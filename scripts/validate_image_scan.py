@@ -11,10 +11,33 @@ import uuid
 PROJECT = Path(__file__).resolve().parents[1]
 
 
+def _text(stream):
+    if stream is None:
+        return ''
+    return stream.decode('utf-8', 'replace') if isinstance(stream, bytes) else stream
+
+
+def _report_unexpected(arguments, outcome, stdout, stderr):
+    """Print the sanitized argv, the outcome and the full captured output, and return the error message."""
+    # The argv holds only executables, image tags and temporary paths; no environment values are passed on it.
+    message = '\n'.join([
+        'Validation command failed: %s (%s)' % (arguments[0], outcome),
+        'argv: ' + ' '.join(str(argument) for argument in arguments),
+        '--- stdout ---', _text(stdout).rstrip('\n'),
+        '--- stderr ---', _text(stderr).rstrip('\n'),
+        '--- end of command output ---'])
+    print(message, file=sys.stderr, flush=True)
+    return message
+
+
 def command(arguments, *, timeout=120, expected=0):
-    result = subprocess.run(arguments, capture_output=True, text=True, timeout=timeout)
+    try:
+        result = subprocess.run(arguments, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(_report_unexpected(arguments, 'timed out after %ss' % timeout, error.stdout, error.stderr)) from error
     if result.returncode != expected:
-        raise RuntimeError('Validation command failed: ' + arguments[0] + ' (exit %s)' % result.returncode)
+        raise RuntimeError(_report_unexpected(
+            arguments, 'exit %s, expected %s' % (result.returncode, expected), result.stdout, result.stderr))
     return result
 
 
