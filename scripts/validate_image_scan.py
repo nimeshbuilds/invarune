@@ -165,6 +165,19 @@ def command(arguments, *, timeout=120, expected=0):
     return result
 
 
+def _package_fixture_executable(destination):
+    """Copy a host executable into the image context; it is never run by this validator.
+
+    /bin/true is used when present. Otherwise the current Python executable is
+    packaged, so the validator can run on hosts that have no /bin/true.
+    """
+    for candidate in ('/bin/true', '/usr/bin/true', sys.executable):
+        if candidate and os.path.isfile(candidate):
+            shutil.copyfile(candidate, destination)
+            return
+    raise RuntimeError('No host executable is available to package as the image fixture binary')
+
+
 def _scan_built(docker, tag, archive, mode, *scan_args, resave=False):
     """Build a scan.py argv: --image when save --platform is available, otherwise --image-archive."""
     if mode == 'runtime':
@@ -203,7 +216,7 @@ ENTRYPOINT ["/app/worker-binary"]
         (context / 'old.env').write_text('API_KEY=syntheticRetainedLayerCredential987654321\n', encoding='utf-8')
         (context / 'replacement.env').write_text('LOG_LEVEL=info\n', encoding='utf-8')
         # A real native executable is packaged, but never executed by this test.
-        shutil.copyfile('/bin/true', context / 'worker-binary')
+        _package_fixture_executable(context / 'worker-binary')
         try:
             command([docker, 'build', '--network=none', '--pull=false', '--tag', tag, str(context)], timeout=180)
             built = True

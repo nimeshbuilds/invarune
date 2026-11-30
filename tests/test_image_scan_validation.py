@@ -243,11 +243,27 @@ class ImageScanCommandTests(unittest.TestCase):
                 raise AssertionError("unexpected expected=%s for %s" % (expected, arguments))
             return result
 
+        missing = {os.path.normpath(path) for path in ("/bin/true", "/usr/bin/true")}
+        real_isfile = validator.os.path.isfile
+        real_copyfile = validator.shutil.copyfile
+
+        def hidden_isfile(path):
+            if os.path.normpath(str(path)) in missing:
+                return False
+            return real_isfile(path)
+
+        def hidden_copyfile(src, dst, *args, **kwargs):
+            if os.path.normpath(str(src)) in missing:
+                raise FileNotFoundError(src)
+            return real_copyfile(src, dst, *args, **kwargs)
+
         with self._without_override(), \
                 patch.object(validator.host_platform, "machine", return_value=machine), \
                 patch.object(validator.shutil, "which", return_value="/usr/bin/docker"), \
                 patch.object(validator, "command", side_effect=fake_command), \
-                patch.object(validator.subprocess, "run", return_value=type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()):
+                patch.object(validator.subprocess, "run", return_value=type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()), \
+                patch.object(validator.os.path, "isfile", hidden_isfile), \
+                patch.object(validator.shutil, "copyfile", hidden_copyfile):
             exit_code = validator.main()
         self.assertEqual(exit_code, 0)
         return scans
