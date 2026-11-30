@@ -1,14 +1,101 @@
 #!/usr/bin/env python3
 """Exercise actual Docker-built artifacts without running the fixture container."""
 import json
+import os
 from pathlib import Path
+import platform as host_platform
+import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import uuid
 
 PROJECT = Path(__file__).resolve().parents[1]
+_ARCH = {
+    'x86_64': 'amd64',
+    'amd64': 'amd64',
+    'aarch64': 'arm64',
+    'arm64': 'arm64',
+}
+_PLATFORM = re.compile(r'^linux/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?$')
+# docker image save --platform was added in Engine 28.0.0 (API 1.48).
+# https://docs.docker.com/engine/release-notes/28/
+_MIN_SAVE_PLATFORM_ENGINE = (28, 0, 0)
+
+
+def image_platform():
+    """Return linux/<arch> for the host, or INVARUNE_IMAGE_PLATFORM when set."""
+    override = os.environ.get('INVARUNE_IMAGE_PLATFORM')
+    if override is not None:
+        if not _PLATFORM.fullmatch(override):
+            raise RuntimeError(
+                'INVARUNE_IMAGE_PLATFORM must be linux/<arch>[/variant], got %r' % override)
+        return override
+    machine = host_platform.machine()
+    mapped = _ARCH.get((machine or '').lower())
+    if mapped is None:
+        raise RuntimeError(
+            'Unrecognized image host architecture %r; set INVARUNE_IMAGE_PLATFORM to linux/<arch>[/variant]'
+            % machine)
+    return 'linux/' + mapped
+
+
+def scan_command(*arguments):
+    """Invoke scan.py with an explicit platform so a multi-manifest archive is unambiguous."""
+    return [sys.executable, str(PROJECT / 'scan.py'), *arguments, '--image-platform', image_platform()]
+
+
+def parse_engine_version(value):
+    """Parse a Docker Engine version such as 28.0.0 or 29.4.2-ce into (major, minor, patch)."""
+    if not isinstance(value, str) or not value.strip():
+        raise RuntimeError('Docker Engine version is missing or empty: %r' % value)
+    match = re.match(r'^(\d+)\.(\d+)(?:\.(\d+))?', value.strip())
+    if not match:
+        raise RuntimeError('Unrecognized Docker Engine version %r' % value)
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+
+
+def parse_docker_version_output(text):
+    """Extract the Server Engine version from `docker version` or `--format` output."""
+    if not isinstance(text, str) or not text.strip():
+        raise RuntimeError('Docker version output is empty')
+    stripped = text.strip()
+    if '\n' not in stripped and re.match(r'^\d+\.\d+', stripped):
+        return stripped.split()[0]
+    parts = re.split(r'(?im)^Server:\s*', text, maxsplit=1)
+    if len(parts) > 1:
+        match = re.search(r'(?im)^\s*Version:\s+(\S+)', parts[1])
+        if match:
+            return match.group(1)
+    raise RuntimeError('Could not parse Docker Engine version from docker version output')
+
+
+def engine_supports_save_platform(version):
+    """True when Engine is 28.0.0 or later and `docker image save --platform` exists."""
+    if isinstance(version, str):
+        version = parse_engine_version(version)
+    return version >= _MIN_SAVE_PLATFORM_ENGINE
+
+
+def image_scan_mode(engine_version):
+    """runtime: scan.py --image (save --platform). archive: save without --platform, reader selects."""
+    if engine_supports_save_platform(engine_version):
+        return 'runtime'
+    return 'archive'
+
+
+def read_docker_engine_version(docker):
+    formatted = command([docker, 'version', '--format', '{{.Server.Version}}'])
+    version = (formatted.stdout or '').strip()
+    if version:
+        parse_engine_version(version)
+        return version.split()[0]
+    listing = command([docker, 'version'])
+    version = parse_docker_version_output(listing.stdout or '')
+    parse_engine_version(version)
+    return version
 
 
 def _text(stream):
@@ -30,6 +117,43 @@ def _report_unexpected(arguments, outcome, stdout, stderr):
     return message
 
 
+def _print_archive_summary(archive):
+    """Print a bounded index.json/manifest.json summary; never layer or config blobs."""
+    try:
+        archive = Path(archive)
+        print('Saved image archive: %s (%d bytes)' % (archive, archive.stat().st_size), flush=True)
+        with tarfile.open(archive, 'r:*') as tf:
+            names = tf.getnames()
+            preview = names[:40]
+            suffix = ' ...' if len(names) > 40 else ''
+            print('Archive members (%d): %s%s' % (len(names), ', '.join(preview), suffix), flush=True)
+            for member in ('index.json', 'manifest.json'):
+                try:
+                    info = tf.getmember(member)
+                except KeyError:
+                    print('%s: not present' % member, flush=True)
+                    continue
+                reader = tf.extractfile(info)
+                if reader is None:
+                    print('%s: not a regular file' % member, flush=True)
+                    continue
+                limit = 65536
+                data = reader.read(limit + 1)
+                truncated = len(data) > limit
+                data = data[:limit]
+                heading = '--- %s (%d bytes%s) ---' % (member, info.size, ', truncated' if truncated else '')
+                print(heading, flush=True)
+                if not truncated:
+                    try:
+                        print(json.dumps(json.loads(data.decode('utf-8')), indent=2, sort_keys=True), flush=True)
+                        continue
+                    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                        pass
+                print(data.decode('utf-8', 'replace') + (' ... [truncated]' if truncated else ''), flush=True)
+    except (OSError, tarfile.TarError, ValueError) as error:
+        print('Could not summarize image archive: %s' % error, file=sys.stderr, flush=True)
+
+
 def command(arguments, *, timeout=120, expected=0):
     try:
         result = subprocess.run(arguments, capture_output=True, text=True, timeout=timeout)
@@ -41,10 +165,25 @@ def command(arguments, *, timeout=120, expected=0):
     return result
 
 
+def _scan_built(docker, tag, archive, mode, *scan_args, resave=False):
+    """Build a scan.py argv: --image when save --platform is available, otherwise --image-archive."""
+    if mode == 'runtime':
+        return scan_command('--image', tag, *scan_args)
+    if resave or not Path(archive).exists():
+        command([docker, 'image', 'save', '--output', str(archive), tag])
+    return scan_command('--image-archive', str(archive), *scan_args)
+
+
 def main():
     docker = shutil.which('docker')
     if not docker:
         raise RuntimeError('Docker is required for this integration validation')
+    engine_version = read_docker_engine_version(docker)
+    mode = image_scan_mode(engine_version)
+    if mode == 'archive':
+        print('Docker Engine %s is older than 28.0.0; docker image save --platform is unavailable. '
+              'Saving without --platform and selecting one image with --image-platform.' % engine_version,
+              flush=True)
     tag = 'nimeshbuild-image-scan-test:' + uuid.uuid4().hex
     built = False
     with tempfile.TemporaryDirectory(prefix='image-cli-validation-') as temporary:
@@ -68,21 +207,26 @@ ENTRYPOINT ["/app/worker-binary"]
         try:
             command([docker, 'build', '--network=none', '--pull=false', '--tag', tag, str(context)], timeout=180)
             built = True
+            # Save before the first scan so CI still records the archive layout if the scan exits 2.
+            archive = root / 'built-image.tar'
+            command([docker, 'image', 'save', '--output', str(archive), tag])
+            _print_archive_summary(archive)
             output = root / 'reference-report'
-            invocation = [sys.executable, str(PROJECT / 'scan.py'), '--image', tag, '--output', str(output), '--summary-json']
+            invocation = _scan_built(docker, tag, archive, mode, '--output', str(output), '--summary-json')
             result = command(invocation, expected=1)
             summary = json.loads(result.stdout)
             report = json.loads((output / 'report.json').read_text(encoding='utf-8'))
+            selected_platform = report['image']['identity']['platform']
+            assert selected_platform == image_platform() or selected_platform.startswith(image_platform() + '/')
+            print('Selected image platform: %s' % selected_platform, flush=True)
             assert summary['image']['container_started'] is False
             assert report['summary']['coverage_gaps'] == 0, report['coverage']['errors']
             assert any(item['rule_id'] == 'AI003' and item['path'] == 'rootfs/app/dist/worker.py' for item in report['findings'])
             assert any(item['rule_id'] == 'AI010' and item['image_context'] == 'runtime_configuration' for item in report['findings'])
             assert any(item['rule_id'] == 'AI010' and item['image_context'] == 'retained_layer' for item in report['findings'])
             assert report['image']['binary_logic_analyzed'] is False
-            archive = root / 'built-image.tar'
-            command([docker, 'image', 'save', '--output', str(archive), tag])
             archive_output = root / 'archive-report'
-            command([sys.executable, str(PROJECT / 'scan.py'), '--image-archive', str(archive), '--output', str(archive_output)], expected=1)
+            command(scan_command('--image-archive', str(archive), '--output', str(archive_output)), expected=1)
             archive_report = json.loads((archive_output / 'report.json').read_text(encoding='utf-8'))
             assert report['image']['identity']['config_digest'] == archive_report['image']['identity']['config_digest']
             assert report['findings'] == archive_report['findings']
@@ -92,8 +236,8 @@ ENTRYPOINT ["/app/worker-binary"]
                 item['rule_id']: {'status': 'justified', 'reason': 'Synthetic built-image review fixture only.'}
                 for item in report['findings']}}), encoding='utf-8')
             reviewed_output = root / 'reviewed-reference-report'
-            command([sys.executable, str(PROJECT / 'scan.py'), '--image', tag, '--output', str(reviewed_output),
-                     '--review-config', str(review_config)])
+            command(_scan_built(docker, tag, archive, mode, '--output', str(reviewed_output),
+                                '--review-config', str(review_config)))
             reviewed = json.loads((reviewed_output / 'report.json').read_text(encoding='utf-8'))
             assert reviewed['summary']['open_findings'] == 0
             assert reviewed['summary']['justified_findings'] == len(report['findings'])
@@ -107,7 +251,8 @@ ENTRYPOINT ["/app/worker-binary"]
             # Verify the source-free, metadata-only path on an actual built image.
             (context / 'Dockerfile').write_text('FROM scratch\nCOPY worker-binary /app/worker\nUSER 1000\nENTRYPOINT ["/app/worker"]\n', encoding='utf-8')
             command([docker, 'build', '--network=none', '--pull=false', '--tag', tag, str(context)], timeout=180)
-            result = command([sys.executable, str(PROJECT / 'scan.py'), '--image', tag, '--output', str(root / 'binary-report'), '--summary-json'])
+            result = command(_scan_built(docker, tag, archive, mode, '--output', str(root / 'binary-report'), '--summary-json',
+                                         resave=True))
             binary = json.loads(result.stdout)
             assert binary['image']['analysis_scope'] == 'metadata_only'
             assert binary['summary']['packaged_source_files_inspected'] == 0

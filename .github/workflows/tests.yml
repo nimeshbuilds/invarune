@@ -243,5 +243,12 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.12'
+      - name: Record Docker runtime and buildx versions
+        run: |
+          docker version
+          echo '--- docker info (driver, storage, containerd) ---'
+          docker info | grep -Ei 'driver|storage|containerd|snapshotter' || true
+          echo '--- docker buildx ---'
+          docker buildx version || true
       - name: Inspect actual Docker-built artifacts without starting containers
         run: python scripts/validate_image_scan.py
