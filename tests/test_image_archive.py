@@ -414,6 +414,47 @@ class ImageArchiveTests(unittest.TestCase):
             result = self.scan([[('file', 'x'), {'path': 'alias', 'kind': 'symlink', 'target': 'file'}]])
         self.assertEqual((result['root'] / 'alias').read_text(), 'x')
 
+    def test_synthetic_multi_manifest_oci_archive_requires_unambiguous_platform(self):
+        """A tarfile-built OCI archive with two image manifests is ambiguous until a platform is chosen."""
+        def put_blob(store, data, media):
+            digest = hashlib.sha256(data).hexdigest()
+            store['blobs/sha256/' + digest] = data
+            return {'mediaType': media, 'size': len(data), 'digest': 'sha256:' + digest}
+
+        def image_manifest(store, layer, os_name, architecture):
+            config = json_bytes({
+                'os': os_name, 'architecture': architecture, 'config': {},
+                'rootfs': {'type': 'layers', 'diff_ids': ['sha256:' + hashlib.sha256(layer).hexdigest()]},
+            })
+            manifest = json_bytes({
+                'schemaVersion': 2,
+                'config': put_blob(store, config, 'application/vnd.oci.image.config.v1+json'),
+                'layers': [put_blob(store, layer, 'application/vnd.oci.image.layer.v1.tar')],
+            })
+            descriptor = put_blob(store, manifest, 'application/vnd.oci.image.manifest.v1+json')
+            descriptor['platform'] = {'os': os_name, 'architecture': architecture}
+            return descriptor
+
+        store = {}
+        intended = image_manifest(store, tar_bytes([('app/intended.txt', 'amd64-image')]), 'linux', 'amd64')
+        other = image_manifest(store, tar_bytes([('app/other.txt', 'other-image')]), 'unknown', 'unknown')
+        store['oci-layout'] = json_bytes({'imageLayoutVersion': '1.0.0'})
+        store['index.json'] = json_bytes({'schemaVersion': 2, 'manifests': [intended, other]})
+        with tarfile.open(self.archive, 'w') as archive:
+            for name, data in store.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+
+        with self.assertRaisesRegex(ImageArchiveError, 'multiple images'):
+            materialize_image(self.archive, self.out)
+        selected = self.base / 'selected-amd64'
+        selected.mkdir()
+        result = materialize_image(self.archive, selected, platform='linux/amd64')
+        self.assertEqual(result['identity']['platform'], 'linux/amd64')
+        self.assertEqual((result['root'] / 'app/intended.txt').read_text(), 'amd64-image')
+        self.assertFalse((result['root'] / 'app/other.txt').exists())
+
 
 if __name__ == '__main__':
     unittest.main()
